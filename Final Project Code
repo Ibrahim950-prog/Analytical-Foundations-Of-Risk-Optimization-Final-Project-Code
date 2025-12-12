@@ -1,0 +1,587 @@
+"""
+Black-Litterman vs Modified Black-Litterman: Comparative Empirical Study
+"""
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from scipy.optimize import minimize
+import warnings
+warnings.filterwarnings('ignore')
+
+# Set random seed for reproducibility
+np.random.seed(42)
+
+class BlackLittermanModel:
+    """
+    Implementation of Black-Litterman portfolio optimization.
+    Supports both original BL and modified BL (market-based) approaches.
+    """
+    
+    def __init__(self, returns, market_caps=None, risk_free_rate=0.02):
+        """
+        Initialize the Black-Litterman model.
+        
+        Parameters:
+        -----------
+        returns : pd.DataFrame
+            Historical returns of assets (rows=time, columns=assets)
+        market_caps : dict or pd.Series, optional
+            Market capitalizations for equilibrium weights
+        risk_free_rate : float
+            Annual risk-free rate (default: 2%)
+        """
+        self.returns = returns
+        self.assets = returns.columns.tolist()
+        self.n_assets = len(self.assets)
+        self.rf = risk_free_rate
+        
+        # Compute covariance matrix (annualized) - CONVERT TO NUMPY
+        self.Sigma = (returns.cov() * 12).values  # .values converts to numpy array
+        
+        # Set equilibrium weights
+        if market_caps is not None:
+            total_cap = sum(market_caps.values())
+            self.w_eq = np.array([market_caps[asset]/total_cap for asset in self.assets])
+        else:
+            # Equal weights if no market cap data
+            self.w_eq = np.ones(self.n_assets) / self.n_assets
+            
+        # Risk aversion parameter (typically 1-3)
+        self.lam = 2.5
+        
+        # Compute equilibrium returns (implied returns from CAPM)
+        self.pi = self.lam * self.Sigma @ self.w_eq
+        
+    def set_views(self, P, Q, omega=None, confidence_level=1.0):
+        """
+        Set investor views on the market.
+        
+        Parameters:
+        -----------
+        P : np.array
+            Pick matrix (K x N) defining view portfolios
+        Q : np.array
+            View returns (K x 1)
+        omega : np.array, optional
+            Uncertainty matrix for views (K x K)
+        confidence_level : float
+            Confidence in views (0 to inf), higher = more confident
+        """
+        self.P = P
+        self.Q = Q.reshape(-1, 1) if Q.ndim == 1 else Q
+        self.K = P.shape[0]
+        
+        # Set omega (view uncertainty) if not provided
+        if omega is None:
+            # Default: proportional to market uncertainty
+            self.Omega = (1/confidence_level) * (P @ self.Sigma @ P.T)
+        else:
+            self.Omega = omega
+    
+    def compute_original_bl(self, tau=0.025):
+        """
+        Compute posterior using Original Black-Litterman model.
+        
+        Parameters:
+        -----------
+        tau : float
+            Scalar representing uncertainty in prior (typically 0.01 - 0.05)
+            
+        Returns:
+        --------
+        mu_bl : np.array
+            Posterior expected returns (1D array)
+        Sigma_bl : np.array
+            Posterior covariance matrix (2D array)
+        """
+        # Reshape pi to column vector for matrix operations
+        pi_col = self.pi.reshape(-1, 1)
+        
+        # Posterior mean
+        mu_bl = pi_col + tau * self.Sigma @ self.P.T @ \
+                np.linalg.inv(tau * self.P @ self.Sigma @ self.P.T + self.Omega) @ \
+                (self.Q - self.P @ pi_col)
+        
+        # Posterior covariance
+        Sigma_bl = (1 + tau) * self.Sigma - \
+                   tau**2 * self.Sigma @ self.P.T @ \
+                   np.linalg.inv(tau * self.P @ self.Sigma @ self.P.T + self.Omega) @ \
+                   self.P @ self.Sigma
+        
+        return mu_bl.flatten(), Sigma_bl
+    
+    def compute_modified_bl(self):
+        """
+        Compute posterior using Modified (Market-based) Black-Litterman model.
+        
+        Returns:
+        --------
+        mu_m_bl : np.array
+            Posterior expected returns (1D array)
+        Sigma_m_bl : np.array
+            Posterior covariance matrix (2D array)
+        """
+        # Reshape pi to column vector for matrix operations
+        pi_col = self.pi.reshape(-1, 1)
+        
+        # Posterior mean (no tau parameter)
+        mu_m_bl = pi_col + self.Sigma @ self.P.T @ \
+                  np.linalg.inv(self.P @ self.Sigma @ self.P.T + self.Omega) @ \
+                  (self.Q - self.P @ pi_col)
+        
+        # Posterior covariance (shrinkage, not inflation)
+        Sigma_m_bl = self.Sigma - self.Sigma @ self.P.T @ \
+                     np.linalg.inv(self.P @ self.Sigma @ self.P.T + self.Omega) @ \
+                     self.P @ self.Sigma
+        
+        return mu_m_bl.flatten(), Sigma_m_bl
+
+
+class PortfolioOptimizer:
+    """
+    Mean-variance portfolio optimization with constraints.
+    """
+    
+    def __init__(self, mu, Sigma, risk_free_rate=0.02):
+        self.mu = mu
+        self.Sigma = Sigma
+        self.rf = risk_free_rate
+        self.n = len(mu)
+    
+    def maximize_sharpe(self, allow_short=False):
+        """Find the maximum Sharpe ratio portfolio."""
+        def neg_sharpe(w):
+            ret = w @ self.mu
+            vol = np.sqrt(w @ self.Sigma @ w)
+            return -(ret - self.rf) / vol if vol > 0 else 1e10
+        
+        constraints = [{'type': 'eq', 'fun': lambda w: np.sum(w) - 1}]
+        bounds = tuple((-1, 1) if allow_short else (0, 1) for _ in range(self.n))
+        w0 = np.ones(self.n) / self.n
+        
+        result = minimize(neg_sharpe, w0, method='SLSQP', 
+                         bounds=bounds, constraints=constraints)
+        
+        return result.x
+    
+    def efficient_frontier(self, n_points=50, allow_short=False):
+        """Compute the efficient frontier."""
+        min_ret = np.min(self.mu)
+        max_ret = np.max(self.mu)
+        target_returns = np.linspace(min_ret, max_ret, n_points)
+        
+        returns = []
+        volatilities = []
+        weights_list = []
+        
+        for target in target_returns:
+            try:
+                w = self._min_variance_target_return(target, allow_short)
+                ret = w @ self.mu
+                vol = np.sqrt(w @ self.Sigma @ w)
+                
+                returns.append(ret)
+                volatilities.append(vol)
+                weights_list.append(w)
+            except:
+                continue
+        
+        return np.array(returns), np.array(volatilities), np.array(weights_list)
+    
+    def _min_variance_target_return(self, target_return, allow_short=False):
+        """Helper function to minimize variance for a target return."""
+        def portfolio_variance(w):
+            return w @ self.Sigma @ w
+        
+        constraints = [
+            {'type': 'eq', 'fun': lambda w: np.sum(w) - 1},
+            {'type': 'eq', 'fun': lambda w: w @ self.mu - target_return}
+        ]
+        
+        bounds = tuple((-1, 1) if allow_short else (0, 1) for _ in range(self.n))
+        w0 = np.ones(self.n) / self.n
+        result = minimize(portfolio_variance, w0, method='SLSQP',
+                         bounds=bounds, constraints=constraints)
+        
+        return result.x
+
+
+def load_data_from_csv(filepath):
+    """
+    Load data from the synthetic BL CSV file created earlier.
+
+    Assumes:
+      - First column is the date index
+      - Columns are like: Price_SPY, Price_EWG, ..., Ret_SPY, ...
+    """
+    # Read CSV with header, index is first column (dates)
+    df = pd.read_csv(filepath, index_col=0)
+    
+    # Convert index to datetime (format like '2015-01-31')
+    df.index = pd.to_datetime(df.index)
+    
+    # Identify price and return columns by prefix
+    price_cols = [c for c in df.columns if c.startswith("Price_")]
+    return_cols = [c for c in df.columns if c.startswith("Ret_")]
+    
+    # Build prices DataFrame
+    prices = df[price_cols].copy()
+    prices.columns = [c.replace("Price_", "") for c in price_cols]
+    
+    # Build returns DataFrame
+    returns = df[return_cols].copy()
+    returns.columns = [c.replace("Ret_", "") for c in return_cols]
+    
+    # Ensure numeric
+    prices = prices.apply(pd.to_numeric)
+    returns = returns.apply(pd.to_numeric)
+
+    print("Using price/return columns from synthetic BL dataset")
+    
+    return returns, prices
+
+
+def main():
+    """
+    Main function to run the complete Black-Litterman comparison analysis.
+    """
+    
+    
+    print("BLACK-LITTERMAN vs MODIFIED BLACK-LITTERMAN COMPARISON")
+    
+    print()
+    
+    
+    # 1. DATA LOADING
+    
+    print("STEP 1: DATA LOADING")
+    
+    
+    # CSV file path
+    csv_filepath = "C:/Users/ibrah/OneDrive/Desktop/KU/Phd 1st Semester/Analytical Found. Of Risk & Optimization/BL_example_dataset_v2_SPY_EWG_EWL_EWP_EWI_EWC_2015_2024.csv"
+    
+    print(f"\nLoading data from: {csv_filepath}")
+    
+    try:
+        returns, prices = load_data_from_csv(csv_filepath)
+    except Exception as e:
+        print(f"\nError loading data: {e}")
+        print("\nPlease ensure the CSV file path is correct.")
+        print("The data should have columns like: Date, Price.SPY, Price.EWG, etc.")
+        return
+    
+    # Define tickers
+    tickers = {
+        'SPY': 'US',
+        'EWG': 'Germany',
+        'EWL': 'Switzerland',
+        'EWP': 'Spain',
+        'EWI': 'Italy',
+        'EWC': 'Canada'
+    }
+    
+    # Filter to available assets
+    available_assets = [t for t in tickers.keys() if t in returns.columns]
+    returns = returns[available_assets]
+    prices = prices[available_assets]
+    
+    # Market capitalizations (approximate, in billions USD)
+    market_caps = {
+    'SPY': 4000,
+    'EWG': 2000,
+    'EWL': 1500,
+    'EWP': 800,
+    'EWI': 600,
+    'EWC': 2500
+    }
+
+    
+    # Filter market caps to available assets
+    market_caps = {k: v for k, v in market_caps.items() if k in available_assets}
+    
+    print(f"\nData Summary:")
+    print(f"  Period: {returns.index[0].date()} to {returns.index[-1].date()}")
+    print(f"  Assets: {len(available_assets)}")
+    print(f"  Observations: {len(returns)}")
+    print(f"  Available assets: {', '.join(available_assets)}")
+    
+    
+    # 2. MODEL SETUP
+    
+    print("STEP 2: MODEL INITIALIZATION")
+    
+    
+    bl_model = BlackLittermanModel(returns, market_caps, risk_free_rate=0.02)
+    
+    print(f"\nEquilibrium Weights:")
+    for ticker, weight in zip(available_assets, bl_model.w_eq):
+        print(f"  {ticker} ({tickers[ticker]:12s}): {weight:6.2%}")
+    
+    print(f"\nImplied Equilibrium Returns (π):")
+    for ticker, ret in zip(available_assets, bl_model.pi):
+        print(f"  {ticker} ({tickers[ticker]:12s}): {ret:7.2%}")
+    
+    
+    # 3. DEFINE VIEWS
+    print("STEP 3: INVESTOR VIEWS")
+   
+    
+    n = len(available_assets)
+    
+    # Create asset index mapping
+    asset_idx = {asset: i for i, asset in enumerate(available_assets)}
+    
+    # Ensure we have all required assets for the views
+    required_assets = ['SPY', 'EWG', 'EWL', 'EWP', 'EWI']
+    missing_assets = [a for a in required_assets if a not in asset_idx]
+    
+    if missing_assets:
+        print(f"\nWarning: Missing assets for views: {missing_assets}")
+        print("Using default views instead.")
+        # Fallback to default views
+        P = np.zeros((2, n))
+        P[0, 0] = 1
+        P[1, asset_idx[available_assets[0]]] = 1
+        P[1, asset_idx[available_assets[1]]] = -1
+        Q = np.array([0.05, -0.03])
+        view1_text = "Default view 1"
+        view2_text = "Default view 2"
+    else:
+        P = np.zeros((2, n))
+        
+        # View 1: EWG - SPY = +3%
+        P[0, asset_idx['SPY']] = -1
+        P[0, asset_idx['EWG']] = +1
+        view1_text = "Germany (EWG) will outperform US (SPY) by 3% annualized"
+        
+        # View 2: 0.5(EWP + EWI) - EWL = +2%
+        P[1, asset_idx['EWL']] = -1
+        P[1, asset_idx['EWP']] = +0.5
+        P[1, asset_idx['EWI']] = +0.5
+        view2_text = "Southern Europe (0.5×Spain + 0.5×Italy) will outperform Switzerland by 2% annualized"
+        
+        # View returns (annualized, since we're using annualized Sigma)
+        Q = np.array([0.03, 0.02])
+    
+    # Confidence level (c = 1 means moderate confidence)
+    confidence_level = 1.0
+    
+    bl_model.set_views(P, Q, confidence_level=confidence_level)
+    
+    print(f"\nView 1: {view1_text}")
+    print(f"  Expected return difference: +3.00%")
+    print(f"\nView 2: {view2_text}")
+    print(f"  Expected return difference: +2.00%")
+    print(f"\nConfidence Level (c): {confidence_level}")
+    
+    print(f"\nPick Matrix (P):")
+    print(pd.DataFrame(P, columns=available_assets, 
+                      index=['View 1: EWG-SPY', 'View 2: 0.5(EWP+EWI)-EWL']))
+    
+    print(f"\nView Returns (Q): {Q}")
+    
+    # Display Omega matrix
+    print(f"\nView Uncertainty Matrix (Ω):")
+    print(pd.DataFrame(bl_model.Omega, 
+                      columns=['View 1', 'View 2'],
+                      index=['View 1', 'View 2']).round(6))
+    
+    
+    # 4. COMPUTE POSTERIORS
+    print("STEP 4: POSTERIOR DISTRIBUTIONS")
+   
+    
+    # Original BL
+    tau_values = [0.01, 0.025, 0.05]
+    results_original = {}
+    
+    print("\n--- Original Black-Litterman ---")
+    for tau in tau_values:
+        mu_bl, Sigma_bl = bl_model.compute_original_bl(tau=tau)
+        results_original[tau] = (mu_bl, Sigma_bl)
+        
+        print(f"\nτ = {tau}")
+        print(f"Posterior Returns (μ_BL):")
+        for ticker, ret in zip(available_assets, mu_bl):
+            print(f"  {ticker}: {ret:7.2%}")
+    
+    # Modified BL
+    print("\n--- Modified Black-Litterman (Market-based) ---")
+    mu_m_bl, Sigma_m_bl = bl_model.compute_modified_bl()
+    
+    print(f"\nPosterior Returns (μ_m_BL):")
+    for ticker, ret in zip(available_assets, mu_m_bl):
+        print(f"  {ticker}: {ret:7.2%}")
+    
+    
+    # 5. PORTFOLIO OPTIMIZATION
+    print("STEP 5: OPTIMAL PORTFOLIOS")
+    
+    
+    # Prior (Equilibrium)
+    print("\n--- Prior (Equilibrium) Portfolio ---")
+    for ticker, weight in zip(available_assets, bl_model.w_eq):
+        print(f"  {ticker}: {weight:6.2%}")
+    
+    # Original BL
+    print("\n--- Original BL (τ=0.025) Portfolio ---")
+    opt_original = PortfolioOptimizer(results_original[0.025][0], 
+                                     results_original[0.025][1])
+    w_original = opt_original.maximize_sharpe(allow_short=False)
+    for ticker, weight in zip(available_assets, w_original):
+        print(f"  {ticker}: {weight:6.2%}")
+    
+    # Modified BL
+    print("\n--- Modified BL Portfolio ---")
+    opt_modified = PortfolioOptimizer(mu_m_bl, Sigma_m_bl)
+    w_modified = opt_modified.maximize_sharpe(allow_short=False)
+    for ticker, weight in zip(available_assets, w_modified):
+        print(f"  {ticker}: {weight:6.2%}")
+    
+   
+    # 6. VISUALIZATION
+    print("STEP 6: CREATING VISUALIZATIONS")
+    
+    
+    # Create Figure 1-style comparison (like Meucci paper) - 3 panels
+    fig_meucci = plt.figure(figsize=(18, 5))
+    
+    # Left panel: Reference Model (Prior)
+    ax_ref = plt.subplot(1, 3, 1)
+    opt_prior = PortfolioOptimizer(bl_model.pi, bl_model.Sigma)
+    ret_prior, vol_prior, weights_prior = opt_prior.efficient_frontier(n_points=50)
+    
+    # Add stacked area plot for portfolio composition
+    ax_ref.stackplot(vol_prior, weights_prior.T, 
+                     labels=available_assets, alpha=0.7)
+    ax_ref.set_xlabel('Volatility', fontsize=11)
+    ax_ref.set_ylabel('Composition', fontsize=11)
+    ax_ref.set_title('REFERENCE MODEL', fontsize=12, fontweight='bold')
+    ax_ref.set_ylim([0, 1])
+    ax_ref.grid(True, alpha=0.3)
+    ax_ref.legend(loc='upper left', fontsize=9)
+    
+    # Middle panel: Original BL Posterior
+    ax_orig = plt.subplot(1, 3, 2)
+    ret_orig, vol_orig, weights_orig = opt_original.efficient_frontier(n_points=50)
+    
+    # Add stacked area plot for portfolio composition
+    ax_orig.stackplot(vol_orig, weights_orig.T, 
+                      labels=available_assets, alpha=0.7)
+    ax_orig.set_xlabel('Volatility', fontsize=11)
+    ax_orig.set_ylabel('Composition', fontsize=11)
+    ax_orig.set_title('ORIGINAL BL (τ=0.025)', fontsize=12, fontweight='bold')
+    ax_orig.set_ylim([0, 1])
+    ax_orig.grid(True, alpha=0.3)
+    ax_orig.legend(loc='upper left', fontsize=9)
+    
+    # Right panel: Modified BL Posterior
+    ax_post = plt.subplot(1, 3, 3)
+    ret_mod, vol_mod, weights_mod = opt_modified.efficient_frontier(n_points=50)
+    
+    # Add stacked area plot for portfolio composition
+    ax_post.stackplot(vol_mod, weights_mod.T, 
+                      labels=available_assets, alpha=0.7)
+    ax_post.set_xlabel('Volatility', fontsize=11)
+    ax_post.set_ylabel('Composition', fontsize=11)
+    ax_post.set_title('MODIFIED BL', fontsize=12, fontweight='bold')
+    ax_post.set_ylim([0, 1])
+    ax_post.grid(True, alpha=0.3)
+    ax_post.legend(loc='upper left', fontsize=9)
+    
+    plt.tight_layout()
+    
+    # Main results figure
+    fig = plt.figure(figsize=(16, 12))
+    
+    # Returns comparison
+    ax1 = plt.subplot(3, 2, 1)
+    comparison_df = pd.DataFrame({
+        'Prior (π)': bl_model.pi,
+        'Original BL (τ=0.025)': results_original[0.025][0],
+        'Modified BL': mu_m_bl
+    }, index=available_assets)
+    comparison_df.plot(kind='bar', ax=ax1, rot=45)
+    ax1.set_title('Expected Returns Comparison', fontsize=12, fontweight='bold')
+    ax1.set_ylabel('Annual Return')
+    ax1.legend(loc='best')
+    ax1.grid(True, alpha=0.3)
+    
+    # Weights comparison
+    ax2 = plt.subplot(3, 2, 2)
+    weight_comparison = pd.DataFrame({
+        'Equilibrium': bl_model.w_eq,
+        'Original BL': w_original,
+        'Modified BL': w_modified
+    }, index=available_assets)
+    weight_comparison.plot(kind='bar', ax=ax2, rot=45)
+    ax2.set_title('Portfolio Weights Comparison', fontsize=12, fontweight='bold')
+    ax2.set_ylabel('Weight')
+    ax2.legend(loc='best')
+    ax2.grid(True, alpha=0.3)
+    
+    
+    plt.tight_layout()
+    
+    # Additional comparison: All three models on one efficient frontier plot
+    fig_ef = plt.figure(figsize=(10, 6))
+    ax_ef = plt.subplot(1, 1, 1)
+    
+    # Plot all three efficient frontiers
+    ax_ef.plot(vol_prior, ret_prior, 'b-', linewidth=2.5, label='Prior (Equilibrium)', alpha=0.8)
+    
+    ret_orig, vol_orig, _ = opt_original.efficient_frontier(n_points=50)
+    ax_ef.plot(vol_orig, ret_orig, 'g--', linewidth=2.5, label='Original BL (τ=0.025)', alpha=0.8)
+    
+    ax_ef.plot(vol_mod, ret_mod, 'r-', linewidth=2.5, label='Modified BL', alpha=0.8)
+    
+    # Mark the maximum Sharpe ratio portfolios
+    sr_prior = (bl_model.w_eq @ bl_model.pi - 0.02) / np.sqrt(bl_model.w_eq @ bl_model.Sigma @ bl_model.w_eq)
+    vol_prior_sr = np.sqrt(bl_model.w_eq @ bl_model.Sigma @ bl_model.w_eq)
+    ret_prior_sr = bl_model.w_eq @ bl_model.pi
+    
+    sr_orig = (w_original @ results_original[0.025][0] - 0.02) / np.sqrt(w_original @ results_original[0.025][1] @ w_original)
+    vol_orig_sr = np.sqrt(w_original @ results_original[0.025][1] @ w_original)
+    ret_orig_sr = w_original @ results_original[0.025][0]
+    
+    sr_mod = (w_modified @ mu_m_bl - 0.02) / np.sqrt(w_modified @ Sigma_m_bl @ w_modified)
+    vol_mod_sr = np.sqrt(w_modified @ Sigma_m_bl @ w_modified)
+    ret_mod_sr = w_modified @ mu_m_bl
+    
+    ax_ef.scatter([vol_prior_sr], [ret_prior_sr], s=150, c='blue', marker='o', 
+                  edgecolors='black', linewidths=2, zorder=5, label=f'Prior Max SR={sr_prior:.3f}')
+    ax_ef.scatter([vol_orig_sr], [ret_orig_sr], s=150, c='green', marker='s', 
+                  edgecolors='black', linewidths=2, zorder=5, label=f'Original BL Max SR={sr_orig:.3f}')
+    ax_ef.scatter([vol_mod_sr], [ret_mod_sr], s=150, c='red', marker='^', 
+                  edgecolors='black', linewidths=2, zorder=5, label=f'Modified BL Max SR={sr_mod:.3f}')
+    
+    ax_ef.set_xlabel('Volatility (Annualized)', fontsize=12, fontweight='bold')
+    ax_ef.set_ylabel('Expected Return (Annualized)', fontsize=12, fontweight='bold')
+    ax_ef.set_title('Efficient Frontiers: Reference vs BL Models', fontsize=14, fontweight='bold')
+    ax_ef.legend(loc='best', fontsize=10)
+    ax_ef.grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+   
+    
+    plt.show()
+    
+    return {
+        'returns': returns,
+        'prices': prices,
+        'bl_model': bl_model,
+        'results_original': results_original,
+        'mu_m_bl': mu_m_bl,
+        'Sigma_m_bl': Sigma_m_bl,
+        'weights': {
+            'prior': bl_model.w_eq,
+            'original': w_original,
+            'modified': w_modified
+        }
+    }
+
+
+if __name__ == "__main__":
+    results = main()
